@@ -54,6 +54,10 @@ global StepY := ArrowStepY
 global CheckDistance := ArrowCheckDistance ; Scaled distance for edge check
 global EdgeStripSize := ArrowEdgeStripSize  ; Scaled edge strip size
 global MinEdgeMatches := ArrowMinEdgeMatches    ; Minimum matches to determine edge
+global MissionFrameColor := 0xC9B269        ; Stratagem frame border RGB color
+global FrameColorTol := 20                 ; Per-channel tolerance for frame color
+global AutomaticVerticalStepCorrection := true
+global OCR_VerticalStepDebugInfo := ""
 global CenterStability := ArrowCenterStability  ; Scaled center stability radius
 global OCR_settingsGui := 0
 global OCR_IniPath := A_ScriptDir "\\Config\\settings.ini"
@@ -78,6 +82,7 @@ OCR_LoadSettingsFromIni() {
     global ArrowStartX, ArrowStartY, ArrowStepX, ArrowStepY
     global ArrowCheckDistance, ArrowEdgeStripSize, ArrowCenterStability
     global ArrowColor, ColorTolerance, ArrowExtractedColorTolerance, MinEdgeMatches, MaxRows, MaxArrowsPerRow, DebugMode
+    global MissionFrameColor, FrameColorTol, AutomaticVerticalStepCorrection
     global IconSizeOCR, IconStartX, IconStartY, IconVerticalStep, MenuOpenDelay, HUDScale
     global OCR_DetectionMethod, OCR_ShapeFaultTolerance, OCR_ShapeFaultToleranceSteps
     global OCR_UseGray2Two, OCR_UseGrayDiff2Two
@@ -101,6 +106,9 @@ OCR_LoadSettingsFromIni() {
         ColorTolerance := Number(IniRead(OCR_IniPath, section, "ColorTolerance", ColorTolerance))
         ArrowExtractedColorTolerance := Number(IniRead(OCR_IniPath, section, "ArrowExtractedColorTolerance", ArrowExtractedColorTolerance))
         MinEdgeMatches := Number(IniRead(OCR_IniPath, section, "MinEdgeMatches", MinEdgeMatches))
+        MissionFrameColor := Integer(IniRead(OCR_IniPath, section, "MissionFrame", Format("0x{:06X}", MissionFrameColor)))
+        FrameColorTol := Number(IniRead(OCR_IniPath, section, "FrameColorTol", FrameColorTol))
+        AutomaticVerticalStepCorrection := IniRead(OCR_IniPath, section, "AutomaticVerticalStepCorrection", "1") = "1"
         MaxRows := Number(IniRead(OCR_IniPath, section, "MaxRows", MaxRows))
         MaxArrowsPerRow := Number(IniRead(OCR_IniPath, section, "MaxArrowsPerRow", MaxArrowsPerRow))
         DebugMode := IniRead(OCR_IniPath, section, "DebugMode", DebugMode ? "1" : "0") = "1"
@@ -137,6 +145,7 @@ OCR_SaveSettingsToIni() {
     global ArrowStartX, ArrowStartY, ArrowStepX, ArrowStepY
     global ArrowCheckDistance, ArrowEdgeStripSize, ArrowCenterStability
     global ArrowColor, ColorTolerance, ArrowExtractedColorTolerance, MinEdgeMatches, MaxRows, MaxArrowsPerRow, DebugMode
+    global MissionFrameColor, FrameColorTol, AutomaticVerticalStepCorrection
     global IconSizeOCR, IconStartX, IconStartY, IconVerticalStep, MenuOpenDelay
     global OCR_DetectionMethod, OCR_ShapeFaultTolerance, OCR_ShapeFaultToleranceSteps
     global OCR_UseCustomResolution, OCR_CustomWidth, OCR_CustomHeight
@@ -155,6 +164,9 @@ OCR_SaveSettingsToIni() {
     IniWrite(ColorTolerance, OCR_IniPath, section, "ColorTolerance")
     IniWrite(ArrowExtractedColorTolerance, OCR_IniPath, section, "ArrowExtractedColorTolerance")
     IniWrite(MinEdgeMatches, OCR_IniPath, section, "MinEdgeMatches")
+    IniWrite(Format("0x{:06X}", MissionFrameColor), OCR_IniPath, section, "MissionFrame")
+    IniWrite(FrameColorTol, OCR_IniPath, section, "FrameColorTol")
+    IniWrite(AutomaticVerticalStepCorrection ? "1" : "0", OCR_IniPath, section, "AutomaticVerticalStepCorrection")
     IniWrite(MaxRows, OCR_IniPath, section, "MaxRows")
     IniWrite(MaxArrowsPerRow, OCR_IniPath, section, "MaxArrowsPerRow")
     IniWrite(DebugMode ? "1" : "0", OCR_IniPath, section, "DebugMode")
@@ -353,6 +365,146 @@ OCR_InitScaling() {
     CenterStability := Max(0, Round(ArrowCenterStability * ScaleY * HUDScaleFactor))  ; Minimum 0
     
     ; Scaling initialized silently for debug mode
+}
+
+; ============================================================================
+; AUTOMATIC STRATAGEM VERTICAL STEP CORRECTION
+; ============================================================================
+OCR_AutoCorrectVerticalStep(bitmap := 0) {
+    global AutomaticVerticalStepCorrection, MissionFrameColor, FrameColorTol, OCR_VerticalStepDebugInfo
+    global IconStartXScaled, IconStartYScaled, IconVerticalStepScaled
+    global IconVerticalStep, ScaleY, HUDScale, StepY, ArrowStepY
+    global DebugMode, debugGridOverlay
+
+    if (!AutomaticVerticalStepCorrection) {
+        OCR_VerticalStepDebugInfo := "Automatic Vertical Step Correction: OFF"
+            . "`n0 frames found | Applied vertical step: " Format("{:.2f}", StepY) " px"
+        return false
+    }
+
+    ; Start each scan from configured defaults
+    HUDScaleFactor := HUDScale / 0.90
+    StepY := ArrowStepY * ScaleY * HUDScaleFactor
+    IconVerticalStepScaled := IconVerticalStep * ScaleY * HUDScaleFactor
+    framesFound := 0
+    OCR_VerticalStepDebugInfo := "Automatic Vertical Step Correction: ON"
+        . "`n0 frames found | Applied vertical step: " Format("{:.2f}", StepY) " px (default)"
+
+    ; The persistent Debug Mode grid is an always-on-top transparent window. Remove it before the calibration screenshot, then recreate it using the newly calculated spacing.
+    gridWasVisible := DebugMode && IsObject(debugGridOverlay)
+    if (gridWasVisible)
+        HideAimingGrid()
+
+    ownsBitmap := !bitmap
+    if (ownsBitmap)
+        bitmap := Gdip_BitmapFromScreen()
+    if (!bitmap) {
+        if (gridWasVisible)
+            ShowAimingGrid()
+        return false
+    }
+
+    try {
+        ; The three frame borders share the same X coordinate. Search a small horizontal band around the configured icon's left edge to tolerate one- or two-pixel differences in the border position.
+        expectedStep := IconVerticalStep * ScaleY * (HUDScale / 0.90)
+        xMin := Max(0, Round(IconStartXScaled) - 12)
+        xMax := Round(IconStartXScaled) + 12
+        detectedFrames := []
+
+        Loop 3 {
+            slot := A_Index
+            expectedTop := IconStartYScaled + (slot - 1) * expectedStep
+            yMin := Max(0, Floor(expectedTop - 14))
+            yMax := Ceil(expectedTop + 14)
+            bestTop := ""
+            bestBottom := ""
+            bestDistance := 999999
+
+            Loop (xMax - xMin + 1) {
+                x := xMin + A_Index - 1
+                runStart := ""
+                runLength := 0
+
+                Loop (yMax - yMin + 1) {
+                    y := yMin + A_Index - 1
+                    pixel := Gdip_GetPixel(bitmap, x, y)
+                    rgb := pixel & 0xFFFFFF
+                    rDiff := Abs(((rgb >> 16) & 0xFF) - ((MissionFrameColor >> 16) & 0xFF))
+                    gDiff := Abs(((rgb >> 8) & 0xFF) - ((MissionFrameColor >> 8) & 0xFF))
+                    bDiff := Abs((rgb & 0xFF) - (MissionFrameColor & 0xFF))
+                    isMatch := (rDiff <= FrameColorTol && gDiff <= FrameColorTol && bDiff <= FrameColorTol)
+
+                    if (isMatch) {
+                        if (runStart = "")
+                            runStart := y
+                        runLength++
+                    } else {
+                        if (runLength >= 8 && runLength <= 90) {
+                            distance := Abs(runStart - expectedTop)
+                            if (distance < bestDistance) {
+                                bestDistance := distance
+                                bestTop := runStart
+                                bestBottom := y - 1
+                            }
+                        }
+                        runStart := ""
+                        runLength := 0
+                    }
+                }
+                if (runLength >= 8 && runLength <= 90) {
+                    distance := Abs(runStart - expectedTop)
+                    if (distance < bestDistance) {
+                        bestDistance := distance
+                        bestTop := runStart
+                        bestBottom := y
+                    }
+                }
+            }
+
+            if (bestTop = "") {
+                OCR_VerticalStepDebugInfo := "Automatic Vertical Step Correction: ON"
+                    . "`n" detectedFrames.Length " frames found | Applied vertical step: " Format("{:.2f}", StepY) " px (default)"
+                return false
+            }
+            detectedFrames.Push({top: bestTop, bottom: bestBottom})
+            framesFound := detectedFrames.Length
+        }
+
+        ; Use both left corners: the bottom edge validates the detected frame height, while top-to-top distances give the row-to-row step.
+        OCR_VerticalStepDebugInfo := "Automatic Vertical Step Correction: ON"
+            . "`n" framesFound " frames found | Applied vertical step: " Format("{:.2f}", StepY) " px (default)"
+        frameHeight1 := detectedFrames[1].bottom - detectedFrames[1].top + 1
+        frameHeight2 := detectedFrames[2].bottom - detectedFrames[2].top + 1
+        frameHeight3 := detectedFrames[3].bottom - detectedFrames[3].top + 1
+        if (Abs(frameHeight1 - frameHeight2) > 3 || Abs(frameHeight2 - frameHeight3) > 3)
+            return false
+
+        gap1 := detectedFrames[2].top - detectedFrames[1].top
+        gap2 := detectedFrames[3].top - detectedFrames[2].top
+        tolerance := Max(8, Round(expectedStep * 0.15))
+
+        ; Reject unrelated gold UI elements or an inconsistent frame match.
+        if (gap1 <= 0 || gap2 <= 0
+            || Abs(gap1 - expectedStep) > tolerance
+            || Abs(gap2 - expectedStep) > tolerance
+            || Abs(gap1 - gap2) > 3)
+            return false
+
+        measuredStep := (gap1 + gap2) / 2
+        ; Both arrow detection and icon capture use the same measured spacing.
+        StepY := measuredStep
+        IconVerticalStepScaled := measuredStep
+        OCR_VerticalStepDebugInfo := "Automatic Vertical Step Correction: ON"
+            . "`n" framesFound " frames found | Applied vertical step: " Format("{:.2f}", measuredStep) " px"
+        return true
+    } finally {
+        if (ownsBitmap)
+            Gdip_DisposeImage(bitmap)
+
+        ; Restore the overlay after calibration. It now uses corrected values.
+        if (gridWasVisible)
+            ShowAimingGrid()
+    }
 }
 
 ; ============================================================================
@@ -1684,7 +1836,16 @@ WriteResults(stratagems, outputPath := "", profileName := "OCR") {
 ; MAIN FUNCTION
 ; ============================================================================
 OCR_ScanToProfile(outputPath := "", profileName := "OCR") {
-    global DebugMode, OCR_DetectedRowsMap, OCR_DetectionMethod
+    global DebugMode, OCR_DetectedRowsMap, OCR_DetectionMethod, OCR_VerticalStepDebugInfo
+
+    ; Refresh all scaled icon geometry before calibration. The first scan can
+    ; otherwise draw the persistent Debug Mode icon boxes using stale/unscaled
+    ; IconSizeScaled values. The automatic correction then replaces only the
+    ; vertical spacing while preserving the configured icon box size.
+    Icon_InitScaling()
+
+    ; Recalculate the shared row spacing from the first three stratagem frames.
+    OCR_AutoCorrectVerticalStep()
     
     ; For color detection, detect arrow color from the first arrow of the second row (for debug display)
     ; Capture BEFORE ScanAllStratagems runs, otherwise debug overlays pollute the pixel read
@@ -1721,6 +1882,8 @@ OCR_ScanToProfile(outputPath := "", profileName := "OCR") {
     if (foundStratagems.Length = 0) {
         if (DebugMode) {
             msg := Lang.Get("ocr_no_stratagems_found")
+            if (OCR_VerticalStepDebugInfo != "")
+                msg .= "`n`n" OCR_VerticalStepDebugInfo
             if (arrowColorInfo != "")
                 msg .= "`n`n" arrowColorInfo
             result := MsgBox(msg, Lang.Get("ocr_scan_result"), 48)
@@ -1751,6 +1914,8 @@ OCR_ScanToProfile(outputPath := "", profileName := "OCR") {
             msg := knownCount > 0
                 ? Lang.Get("ocr_all_excluded")
                 : Lang.Get("ocr_no_usable")
+            if (OCR_VerticalStepDebugInfo != "")
+                msg .= "`n`n" OCR_VerticalStepDebugInfo
             result := MsgBox(msg, Lang.Get("ocr_scan_result"), 48)
             if (result = "OK")
                 ClearDebugVisualization()
@@ -1773,9 +1938,11 @@ OCR_ScanToProfile(outputPath := "", profileName := "OCR") {
         }
     }
     
-    ; Append detected arrow color info in debug mode
+    ; Append applied vertical spacing and detected arrow color in debug mode
+    if (OCR_VerticalStepDebugInfo != "")
+        msg .= "`n`n" OCR_VerticalStepDebugInfo
     if (arrowColorInfo != "")
-        msg .= "`n" Lang.Get("ocr_detected_arrow_color") "`n" arrowColorInfo
+        msg .= "`n`n" Lang.Get("ocr_detected_arrow_color") "`n" arrowColorInfo
     
     if (DebugMode) {
         result := MsgBox(msg, Lang.Get("ocr_scan_result"), 64)
@@ -1907,8 +2074,10 @@ Icon_CaptureAllIcons() {
     global IconCapturedIcons, IconCapturedCount
     global OCR_ScreenWidth, OCR_ScreenHeight
 
-    ; Initialize scaling
+    ; Initialize scaling, then reapply the mission-specific spacing because
+    ; Icon_InitScaling restores the configured default value.
     Icon_InitScaling()
+    OCR_AutoCorrectVerticalStep()
 
     ; Dispose any previously captured icons
     Icon_DisposeCapturedIcons()
@@ -2098,7 +2267,7 @@ OCR_ShowSettingsWindow() {
     ; -------------------------------------------------------------------------
     ; Groupbox 5: Color Detection
     ; -------------------------------------------------------------------------
-    groupColor := OCR_settingsGui.Add("GroupBox", "x" Scale(310) " y" Scale(85) " w" Scale(290) " h" Scale(250), Lang.Get("color_detection"))
+    groupColor := OCR_settingsGui.Add("GroupBox", "x" Scale(310) " y" Scale(85) " w" Scale(290) " h" Scale(340), Lang.Get("color_detection"))
     OCR_settingsGui.Add("Text", "x" Scale(320) " y" Scale(110) " w" Scale(145), Lang.Get("arrow_color_rgb"))
     edtArrowColor := OCR_settingsGui.Add("Edit", "x+5 w" Scale(120) " Background2f2f2f", Format("0x{:06X}", ArrowColor))
     OCR_settingsGui.Add("Text", "x" Scale(320) " y+" Scale(7) " w" Scale(145), Lang.Get("color_tolerance"))
@@ -2113,14 +2282,21 @@ OCR_ShowSettingsWindow() {
     edtArrowEdgeStripSize := OCR_settingsGui.Add("Edit", "x+5 w" Scale(120) " Background2f2f2f", ArrowEdgeStripSize)
     OCR_settingsGui.Add("Text", "x" Scale(320) " y+" Scale(7) " w" Scale(145), Lang.Get("min_edge_matches"))
     edtMinEdgeMatches := OCR_settingsGui.Add("Edit", "x+5 w" Scale(120) " Background2f2f2f", MinEdgeMatches)
+    global chkAutomaticVerticalStepCorrection := AddStandardCheckBox(OCR_settingsGui, "x" Scale(320) " y+" Scale(7))
+    OCR_settingsGui.Add("Text", "x+0 yp", "Automatic Vertical Step Correction")
+    chkAutomaticVerticalStepCorrection.Value := AutomaticVerticalStepCorrection
+    OCR_settingsGui.Add("Text", "x" Scale(320) " y+" Scale(7) " w" Scale(145), "MissionFrame (RGB):")
+    edtMissionFrameColor := OCR_settingsGui.Add("Edit", "x+5 w" Scale(120) " Background2f2f2f", Format("0x{:06X}", MissionFrameColor))
+    OCR_settingsGui.Add("Text", "x" Scale(320) " y+" Scale(7) " w" Scale(145), "FrameColorTol:")
+    edtFrameColorTol := OCR_settingsGui.Add("Edit", "x+5 w" Scale(120) " Background2f2f2f", FrameColorTol)
     
     ; -------------------------------------------------------------------------
     ; Groupbox 6: Shape Detection
     ; -------------------------------------------------------------------------
-    groupShape := OCR_settingsGui.Add("GroupBox", "x" Scale(310) " y" Scale(350) " w" Scale(290) " h" Scale(245), Lang.Get("shape_detection"))
+    groupShape := OCR_settingsGui.Add("GroupBox", "x" Scale(310) " y" Scale(440) " w" Scale(290) " h" Scale(245), Lang.Get("shape_detection"))
     ; Current template info
     currentTemplate := OCR_GetShapeTemplateResolution()
-    global OCR_templateText := OCR_settingsGui.Add("Text", "x" Scale(320) " y" Scale(375) " w" Scale(265), Lang.Get("template_label") . " " currentTemplate " (" Lang.Get("current_temp") . ")")
+    global OCR_templateText := OCR_settingsGui.Add("Text", "x" Scale(320) " y" Scale(465) " w" Scale(265), Lang.Get("template_label") . " " currentTemplate " (" Lang.Get("current_temp") . ")")
     ; Custom shape template selection
     global chkUseCustomShapeTemplate := AddStandardCheckBox(OCR_settingsGui, "x" Scale(320) " y+" Scale(15) " vChkUseCustomTemplate")
     OCR_settingsGui.Add("Text", "x+0 yp", Lang.Get("use_custom_shape_template_checkbox"))
@@ -2157,7 +2333,7 @@ OCR_ShowSettingsWindow() {
     ; =========================================================================
     ; BUTTONS
     ; =========================================================================
-    btnApply := OCR_settingsGui.Add("Button", "x" Scale(125) " y" Scale(680) " w" Scale(100), Lang.Get("apply"))
+    btnApply := OCR_settingsGui.Add("Button", "x" Scale(125) " y" Scale(700) " w" Scale(100), Lang.Get("apply"))
     btnExclude := OCR_settingsGui.Add("Button", "x+10 yp w" Scale(140), Lang.Get("exclusion_list"))
     btnReset := OCR_settingsGui.Add("Button", "x+10 yp w" Scale(100), Lang.Get("reset"))
     btnExclude.OnEvent("Click", (*) => OCR_ShowExcludeWindow())
@@ -2189,6 +2365,9 @@ OCR_ShowSettingsWindow() {
         ColorTolerance := edtColorTolerance.Value
         ArrowExtractedColorTolerance := edtArrowExtractedColorTolerance.Value
         MinEdgeMatches := edtMinEdgeMatches.Value
+        MissionFrameColor := Integer(edtMissionFrameColor.Value)
+        FrameColorTol := Max(0, Min(255, Number(edtFrameColorTol.Value)))
+        AutomaticVerticalStepCorrection := chkAutomaticVerticalStepCorrection.Value
         ArrowCenterStability := edtArrowCenterStability.Value
         MaxRows := edtMaxRows.Value
         MaxArrowsPerRow := edtMaxArrowsPerRow.Value
@@ -2252,6 +2431,8 @@ OCR_ShowSettingsWindow() {
         ColorTolerance := 60
         ArrowExtractedColorTolerance := 10
         MinEdgeMatches := 4
+        MissionFrameColor := 0xC9B269
+        AutomaticVerticalStepCorrection := true
         MaxRows := 10
         MaxArrowsPerRow := 10
         DebugMode := false
@@ -2300,6 +2481,9 @@ OCR_ShowSettingsWindow() {
         edtColorTolerance.Value := ColorTolerance
         edtArrowExtractedColorTolerance.Value := ArrowExtractedColorTolerance
         edtMinEdgeMatches.Value := MinEdgeMatches
+        edtMissionFrameColor.Value := Format("0x{:06X}", MissionFrameColor)
+        edtFrameColorTol.Value := FrameColorTol
+        chkAutomaticVerticalStepCorrection.Value := AutomaticVerticalStepCorrection
         edtArrowCenterStability.Value := ArrowCenterStability
         edtMaxRows.Value := MaxRows
         edtMaxArrowsPerRow.Value := MaxArrowsPerRow
